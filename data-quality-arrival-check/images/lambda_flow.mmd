@@ -1,0 +1,13 @@
+flowchart TD
+    A["new file in raw/"] --> G{"same file already done?"}
+    G -- yes --> X["skipped_duplicate"]
+    G -- no --> B["Tier 1: file-level checks, S3 metadata + footer"]
+    B --> C{"file-level checks ok?"}
+    C -- no --> Q["quarantine/lambda/"]
+    C -- yes --> D["Tier 2: row-level checks, 250k rows at a time"]
+    D --> E{"bad rows?"}
+    E -- no --> V["validated/lambda/"]
+    E -- yes --> S["validated/lambda/ + rejected/lambda/"]
+    Q --> L[("file log, DynamoDB")]
+    V --> L
+    S --> L

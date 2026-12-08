@@ -1,0 +1,6 @@
+flowchart LR
+    S3[("landed file in S3")] -->|"read 1x"| C["Spark cache<br/>memory, spills to disk"]
+    C --> R1["schema"]
+    C --> R2["names"]
+    C --> R3["notes"]
+    C --> N["number rows + cache"] --> R4["rows"]

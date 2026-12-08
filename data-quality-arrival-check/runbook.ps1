@@ -50,8 +50,14 @@ Select-String -Path .\lambda\lambda_checker.py -Pattern 'PATH_NAME = "lambda"'
 # Glue job script in place: expect 1 line
 Select-String -Path .\glue\glue_etl_job.py -Pattern 'APPROACH = "glue-etl"'
 
-# Glue script is v5 (native Glue DQ rules): expect 2 lines (the docstring and the rule)
-Select-String -Path .\glue\glue_etl_job.py -Pattern 'SchemaMatch "contract" = 1.0'
+# Glue script loads the stored rulesets by name: expect 1 line
+Select-String -Path .\glue\glue_etl_job.py -Pattern 'def load_rulesets'
+
+# Template holds the 4 stored rulesets: expect 4 lines (schema, names, notes, rows)
+Select-String -Path .\infra\template.yaml -Pattern "Type: AWS::Glue::DataQualityRuleset"
+
+# Codecs: expect 3 lines (Lambda parameter gzip, Glue parameter zstd, Lambda fallback gzip)
+Select-String -Path .\infra\template.yaml, .\lambda\lambda_checker.py -Pattern 'Default: gzip', 'Default: zstd', 'OUTPUT_COMPRESSION", "gzip"'
 
 # Template has both approaches: expect 2 lines (the Lambda handler, the Glue script)
 Select-String -Path .\infra\template.yaml -Pattern "Handler: lambda_checker.handler", "ScriptLocation: ../glue/glue_etl_job.py"
@@ -106,10 +112,11 @@ $cs = $null
 $cs = aws cloudformation list-change-sets --stack-name $stack --region $region --query "Summaries[-1].ChangeSetId" --output text
 
 # What it would change (action, resource, replaced?).
-#   Expect Modify (Replacement False): GlueEtlJob (script), GlueEtlRole (DqHistory permission)
-#   Also listed, same code/ARNs (repackaged Lambdas + resources that point at their ARNs): FooterCheckerFunction,
-#     AlertNotifierFunction, AlertNotifierSchedulerRole, AlertNotifierSchedule, CompareStateMachineRole,
-#     CompareStateMachine, RawObjectCreatedRule, RunnerRole, RuleInvokeCheckerPermission (Conditional)
+#   Expect NO Add, NO Remove, Replacement False everywhere. Modify only where something changed, e.g.
+#     Dq*Ruleset (ruleset text), GlueEtlJob (script), GlueEtlCompareStateMachine (definition)
+#   Also listed, same code/ARNs (repackaged Lambdas + resources that point at their ARNs): AlertNotifierFunction,
+#     AlertNotifierSchedulerRole, AlertNotifierSchedule, CompareStateMachineRole, CompareStateMachine,
+#     FooterCheckerFunction, RawObjectCreatedRule, RunnerRole, RuleInvokeCheckerPermission (Conditional)
 #   Must NOT be listed: LanderFunction, LandStateMachine, LakeBucket, YellowRawTable, FileLogTable, any LogGroup
 aws cloudformation describe-change-set --change-set-name $cs --region $region --query "Changes[].ResourceChange.[Action, LogicalResourceId, Replacement]" --output table
 
@@ -129,6 +136,13 @@ aws lambda get-function-configuration --function-name aws-bytes-dq-footer-checke
 
 # Glue job: expect 5.0  G.1X  2  15  40
 aws glue get-job --job-name aws-bytes-dq-glue-etl --region $region --query "Job.[GlueVersion, WorkerType, NumberOfWorkers, Timeout, ExecutionProperty.MaxConcurrentRuns]" --output text
+
+# Codec + ruleset prefix: the job shows "--output_compression": "zstd" and "--dq_ruleset_prefix": "aws-bytes-dq"; the Lambda gzip
+aws glue get-job --job-name aws-bytes-dq-glue-etl --region $region --query "Job.DefaultArguments" --output json
+aws lambda get-function-configuration --function-name aws-bytes-dq-footer-checker --region $region --query "Environment.Variables.OUTPUT_COMPRESSION" --output text
+
+# The 4 stored rulesets exist: expect aws-bytes-dq-names, -notes, -rows, -schema
+aws glue list-data-quality-rulesets --region $region --query "Rulesets[?starts_with(Name, 'aws-bytes-dq-')].Name" --output text
 
 # Lander's last-modified time AFTER: expect the same value as before
 aws lambda get-function-configuration --function-name aws-bytes-dq-lander --region $region --query LastModified --output text
@@ -188,6 +202,56 @@ foreach ($e in $s1, $s2, $s3, $s4) { aws stepfunctions describe-execution --exec
 
 
 # -----------------------------------------------------------------------------
+# 3b. SMOKE RUN AFTER THE STORED RULESETS + ZSTD CHANGE (as the runner) - 2 files, both approaches
+#      2019-01  GZIP source, 1 row group, 7.7M rows, bad rows  -> passed_with_rejects
+#      2020-04  smallest month (238,073 rows)                   -> same status in both approaches
+#    Proves: stored rulesets load and give the same results · zstd output size vs the source ·
+#    Spark partitions / tasks on a 1-row-group file (Spark UI event log).
+#    Cost estimate: 2 Glue runs, about 450 s + 110 s at 2 DPU = ~0.31 DPU-hours = ~$0.14. Lambda: under 1 cent.
+#    Side effects: overwrites these 2 files' file-log rows + outputs (same keys); both get alert_status
+#    "pending" -> the notifier sends 2 emails (one per approach) within 15 minutes. raw/ is not touched.
+# -----------------------------------------------------------------------------
+
+# Output sizes BEFORE (snappy) for both files and both approaches: keep this output
+foreach ($a in "lambda", "glue-etl") { foreach ($m in "year=2019/month=01", "year=2020/month=04") { aws s3 ls s3://$lake/validated/$a/nyc-taxi/yellow/$m/ --profile dqrunner --region $region } }
+
+# Inputs: one prefix per run
+@{ prefix = "raw/nyc-taxi/yellow/year=2019/month=01/" } | ConvertTo-Json -Compress | Set-Content -Path $env:TEMP\dq-k1.json -Encoding ascii
+@{ prefix = "raw/nyc-taxi/yellow/year=2020/month=04/" } | ConvertTo-Json -Compress | Set-Content -Path $env:TEMP\dq-k2.json -Encoding ascii
+
+# Clear first: a failed assignment in PowerShell keeps the OLD value
+$g1 = $null; $g2 = $null; $l1 = $null; $l2 = $null
+
+# Start 4 measuring runs: glue-etl x 2, lambda x 2
+$g1 = aws stepfunctions start-execution --state-machine-arn $smGlue --input file://$env:TEMP\dq-k1.json --profile dqrunner --region $region --query executionArn --output text
+$g2 = aws stepfunctions start-execution --state-machine-arn $smGlue --input file://$env:TEMP\dq-k2.json --profile dqrunner --region $region --query executionArn --output text
+$l1 = aws stepfunctions start-execution --state-machine-arn $smLambda --input file://$env:TEMP\dq-k1.json --profile dqrunner --region $region --query executionArn --output text
+$l2 = aws stepfunctions start-execution --state-machine-arn $smLambda --input file://$env:TEMP\dq-k2.json --profile dqrunner --region $region --query executionArn --output text
+
+# Status: repeat until none shows RUNNING (lambda ~10 s, glue-etl ~5-8 min)
+foreach ($e in $g1, $g2, $l1, $l2) { aws stepfunctions describe-execution --execution-arn $e --profile dqrunner --region $region --query status --output text }
+
+# --- results, ONLY after none shows RUNNING ---
+
+# Summaries (glue-etl ones include billed DPU-hours)
+foreach ($e in $g1, $g2, $l1, $l2) { aws stepfunctions describe-execution --execution-arn $e --profile dqrunner --region $region --query "[status, output]" --output text }
+
+# lambda vs glue-etl per file: status, rows rejected, R1, R2 - both rows of a file must match
+aws dynamodb scan --table-name aws-bytes-dq-file-log --profile dqrunner --region $region --query "sort_by(Items[?(contains(file.S, 'year=2019/month=01/') || contains(file.S, 'year=2020/month=04/')) && (checker.S=='lambda#compare' || checker.S=='glue-etl#compare')], &file.S)[].[file.S, checker.S, status.S, rows_rejected.N, rejects_by_rule.M.negative_trip_duration.N, rejects_by_rule.M.pickup_outside_file_month.N]" --output table
+
+# glue-etl: Spark partitions, job seconds, time per step
+aws dynamodb scan --table-name aws-bytes-dq-file-log --profile dqrunner --region $region --query "Items[?(contains(file.S, 'year=2019/month=01/') || contains(file.S, 'year=2020/month=04/')) && checker.S=='glue-etl#compare'].[file.S, read_partitions.N, job_execution_s.N, step_ms]" --output json
+
+# Output sizes AFTER (zstd): compare with BEFORE and with the raw file
+foreach ($a in "lambda", "glue-etl") { foreach ($m in "year=2019/month=01", "year=2020/month=04") { aws s3 ls s3://$lake/validated/$a/nyc-taxi/yellow/$m/ --profile dqrunner --region $region } }
+aws s3 ls s3://$lake/raw/nyc-taxi/yellow/year=2019/month=01/ --profile dqrunner --region $region
+aws s3 ls s3://$lake/raw/nyc-taxi/yellow/year=2020/month=04/ --profile dqrunner --region $region
+
+# Spark event logs of the 2 runs (as poc-cli: the runner can't read _spark-ui/). Newest 2 files; attach them in the chat
+aws s3 ls s3://$lake/_spark-ui/glue-etl/ --region $region
+
+
+# -----------------------------------------------------------------------------
 # 4. SMOKE RESULTS (as the runner) - ONLY after section 3 shows no RUNNING
 # -----------------------------------------------------------------------------
 
@@ -204,7 +268,7 @@ aws dynamodb scan --table-name aws-bytes-dq-file-log --profile dqrunner --region
 aws dynamodb scan --table-name aws-bytes-dq-file-log --profile dqrunner --region $region --query "Items[?(contains(file.S, 'year=2019/month=01/') || contains(file.S, 'year=2023/month=02/') || contains(file.S, 'year=2025/month=01/')) && checker.S=='glue-etl#compare'].[file.S, reasons.L[].S, notes.L[].S]" --output json
 
 # Planted, glue-etl: file, status, rows rejected, reasons
-#   expect P1 not readable · P2 FileSize + not readable · P3 RowCount · P4 ColumnExists (+ SchemaMatch) · P5 ambiguous
+#   expect P1 not readable · P2 FileSize (stops before the read) · P3 RowCount · P4 ColumnExists (+ SchemaMatch) · P5 ambiguous
 #   · P6 SchemaMatch (fare_amount) · P7 passed_with_rejects 14 · P10 FileSize · P11 both FileUniqueness
 aws dynamodb scan --table-name aws-bytes-dq-file-log --profile dqrunner --region $region --query "sort_by(Items[?starts_with(file.S, 'raw/nyc-taxi/yellow-planted/') && checker.S=='glue-etl#compare'], &file.S)[].[file.S, status.S, rows_rejected.N, reasons.L[].S]" --output json
 
@@ -234,7 +298,7 @@ $glueRun = aws stepfunctions start-execution --state-machine-arn $smGlue --profi
 # Print it
 $glueRun
 
-# Status: repeat until SUCCEEDED or FAILED (93 files, 40 at a time: about 10-15 minutes)
+# Status: repeat until SUCCEEDED or FAILED (93 files, 10 at a time: about 40 minutes)
 aws stepfunctions describe-execution --execution-arn $glueRun --profile dqrunner --region $region --query status --output text
 
 
@@ -365,7 +429,7 @@ aws stepfunctions describe-execution --execution-arn $planted --profile dqrunner
 #   · P6 SchemaMatch (fare_amount) · P10 FileSize · P11 FileUniqueness
 aws dynamodb scan --table-name aws-bytes-dq-file-log --profile dqrunner --region $region --query "Items[?starts_with(file.S, 'raw/nyc-taxi/yellow-planted/') && checker.S=='glue-etl#compare'].[file.S, status.S, rows_rejected.N, reasons.L[0].S, alert_status.S]" --output table
 
-# P8 the SAME P7 file delivered again (same bytes, same S3 checksum) -> expect skipped_duplicate (duplicate_count 1). lambda only.
+# P8 the SAME P7 file delivered again (same bytes, same S3 checksum) -> the Lambda returns skipped_duplicate; the row keeps its status, duplicate_count 1. lambda only.
 aws s3 cp .\planted\p7_tier2_known_bad_rows.parquet s3://$lake/raw/nyc-taxi/yellow-planted/p7_tier2_rows/yellow_tripdata_2019-03.parquet --metadata source-bytes=45678 --profile dqrunner --region $region
 
 # Wait ~1 minute, then: duplicate count + the duplicate run's ID on P7's row (expect 1 and one request ID)

@@ -1,0 +1,7 @@
+flowchart TB
+    subgraph F["one Parquet file (top = start of file)"]
+        direction LR
+        A["PAR1 marker<br/>4 B"] --- B["row groups<br/>(the data)"] --- C["footer<br/>columns, types, row counts"] --- D["footer length<br/>4 B"] --- E["PAR1 marker<br/>4 B"]
+    end
+    G2["GET 2: the footer only"] -.-> C
+    G1["GET 1: last 8 bytes<br/>footer length + PAR1"] -.-> D

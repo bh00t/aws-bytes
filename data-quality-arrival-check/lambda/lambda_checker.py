@@ -1,102 +1,64 @@
 """
-lambda_checker.py - AWS Bytes · Data Quality Check · lambda approach (Lambda function aws-bytes-dq-footer-checker)
-Approach name everywhere: "lambda" (S3 folders, file-log SK lambda / lambda#compare).
-(The AWS function keeps its first name, aws-bytes-dq-footer-checker: renaming it would replace the function
- and delete its log group. Tier 1 reads the Parquet footer; Tier 2 reads the rows.)
+lambda_checker.py - data quality check of one landed TLC Yellow Parquet file.
 
-One landed TLC Yellow month per call. Two tiers of checks:
+Tier 1 = file-level checks (S3 metadata + the Parquet footer); Tier 2 = row-level checks.
+Result: validated/ | rejected/ | quarantine/ (folder "lambda") + one row in the DynamoDB file log.
+How it works: lambda/README.md
 
-TIER 1 - FILE checks: "can this whole file be trusted?"
-  Reads only S3 metadata + the Parquet footer (a few KB), so its cost does not grow with file size.
-    1 readable Parquet footer, row groups add up to num_rows       -> quarantine the whole file
-    2 landed bytes = source bytes (incomplete transfer)             -> quarantine
-    3 rows > 0                                                      -> quarantine
-    4 every contract column present                                 -> quarantine
-    5 spelling not in the contract, or the same column twice        -> quarantine
-    6 column type differs from the contract (Glue table yellow_raw) -> quarantine
-    7 new column not in the contract                                -> pass + note (never blocked)
-    8 same file delivered twice (same S3 checksum, live path only)  -> skip
-  Recorded, no rule: num_rows, size (volume rule on hold).
-
-TIER 2 - ROW checks: "which rows are wrong?"  Runs only when Tier 1 passed.
-  Reads the file in batches of rows and checks each row:
-    R1 negative trip duration: dropoff earlier than pickup          -> row rejected
-    R2 pickup outside the file's month (month taken from the key)   -> row rejected
-  A NULL time cannot be judged, so that rule does not reject the row.
-  A rejected row keeps every original column plus dq_reasons, e.g. "negative_trip_duration;pickup_outside_file_month".
-
-Results and outputs (zone first, then this approach's folder "lambda"):
-  passed               -> validated/lambda/...   server-side copy of the raw file, byte for byte
-  passed_with_rejects  -> validated/lambda/...   valid rows only (a new Parquet file)
-                          rejected/lambda/...    rejected rows + dq_reasons
-  quarantined          -> quarantine/lambda/...  server-side copy of the raw file (Tier 2 not run)
-  skipped_duplicate    -> nothing written (live path only)
-  A copy left in another zone by an earlier result for the same file is deleted (re-published files).
-
-File log (DynamoDB aws-bytes-dq-file-log): one row per file per mode.
-  SK "lambda" = live path (S3 event), SK "lambda#compare" = measuring run (Step Functions aws-bytes-dq-compare).
-  alert_status = "pending" for every quarantined file and every file with rejected rows (live path and
-  measuring run), else "not_needed";
-  the alert notifier Lambda (alert_notifier_lambda.py) emails pending rows and sets them to "sent".
-  run_id = the AWS request ID of the checker Lambda run that wrote the row (his rule, 20-Nov 20:30:
-  every row traces back to the execution that created it; CloudWatch START/END lines carry the same ID).
-  A duplicate delivery (same checksum, live path) is not processed again: the row keeps its run_id, and
-  the duplicate run appends its own request ID to duplicate_run_ids (+ duplicate_count, last_duplicate_at),
-  so every execution leaves its trail (his rule, 20-Nov 20:45).
-
-Modes:
-  live     EventBridge "Object Created" event   -> conditional log row (duplicate guard) + outputs
-  compare  {"bucket","key","mode":"compare"}    -> log row (always written) + outputs; quarantined -> pending
-  dry_run  {"bucket","key","mode":"dry_run"}    -> nothing written; Tier 2 counts only (laptop test)
-
-Needs pyarrow: AWS SDK for pandas managed layer in Lambda; `pip install pyarrow boto3` on the laptop.
-Env vars (template.yaml): FILE_LOG_TABLE (not needed for dry_run), GLUE_DATABASE, GLUE_TABLE.
+Env vars: FILE_LOG_TABLE, GLUE_DATABASE, GLUE_TABLE, OUTPUT_COMPRESSION (default gzip).
+pyarrow comes from the AWS SDK for pandas layer.
 """
 
-import datetime as dt          # timestamps for the log row; month boundaries for rule R2
+import datetime as dt          # log timestamps; month bounds for Pickup outside the file's month
 import os                      # env vars + removing temp files
 import re                      # read the file's year/month from its S3 key
-import resource                # peak memory of this container (comparison metric)
-import struct                  # decode the 4-byte little-endian footer length
-import time                    # duration_ms
-import urllib.parse            # S3 event keys arrive URL-encoded ("=" -> "%3D")
+import resource                # peak memory, written to the file log (max_rss_mb)
+import struct                  # read the footer length stored in the last bytes of the file
+import time                    # timings written to the file log (tier1_ms, duration_ms)
+import urllib.parse            # S3 event keys arrive URL-encoded
 
 import boto3                   # AWS SDK: S3, Glue, DynamoDB
-import pyarrow as pa           # Parquet footer + row reading
-import pyarrow.compute as pc   # vectorised row rules (no Python loop over rows)
+# pyarrow (Apache Arrow for Python): reads the Parquet footer without the rows (Tier 1), reads rows in
+# batches, checks whole columns at once in C++, and writes the output files (Tier 2)
+import pyarrow as pa
+import pyarrow.compute as pc   # row checks on a whole column at once, no Python loop over rows
 import pyarrow.parquet as pq
 
 # Clients are created once per Lambda container and reused across calls
 s3 = boto3.client("s3")
 glue = boto3.client("glue")
 
-PATH_NAME = "lambda"                       # this approach's folder under each zone + file-log SK
+PATH_NAME = "lambda"                       # folder under validated/ rejected/ quarantine/ + name in the file log
 ZONES = ("validated", "rejected", "quarantine")
 PICKUP, DROPOFF = "tpep_pickup_datetime", "tpep_dropoff_datetime"
-TMP = "/tmp"                               # Lambda ephemeral storage (size set in template.yaml)
+TMP = "/tmp"                               # the Lambda's local disk (size set in template.yaml); Tier 2 downloads here
 BATCH_ROWS = 250_000                       # Tier 2 reads this many rows at a time -> memory stays flat
-R1, R2 = "negative_trip_duration", "pickup_outside_file_month"
+# the 2 row checks, as named in dq_reasons and rejects_by_rule
+NEGATIVE_TRIP, OUTSIDE_MONTH = "negative_trip_duration", "pickup_outside_file_month"
+# Parquet codec for the rewritten files (good rows / bad rows). gzip = the codec of the source files that
+# get rewritten. The AWS SDK for pandas layer's pyarrow has only snappy + gzip, so zstd is not possible here.
+CODEC = os.environ.get("OUTPUT_COMPRESSION", "gzip")
+if CODEC != "none" and not pa.Codec.is_available(CODEC):     # fail at start-up, not half-way through a file
+    raise RuntimeError(f"OUTPUT_COMPRESSION={CODEC}: this pyarrow build has no such codec")
 
 
 class NotParquet(Exception):
-    """Raised when the file has no valid Parquet footer (check 1)."""
+    """Raised when the file has no valid Parquet footer (File is readable fails)."""
 
 
 # ---------------------------------------------------------------------------
-# The data contract lives in ONE place: the Glue table yellow_raw (infra/template.yaml) =
-# the feed's original schema (2019 files), exact types. Same reference for every checker path.
-#   - table columns + types              = the expected schema
-#   - table parameter dq.known_spellings = original column spellings (Glue stores lower case)
-# Read on every call (no cache): a contract change takes effect at once, no Lambda redeploy.
+# Expected schema: the Glue table yellow_raw (columns + types, dq.known_spellings).
+# Read on every call, so a change there needs no redeploy.
 # ---------------------------------------------------------------------------
-def load_contract():
-    """Read the columns + dq.known_spellings of the Glue table named in the env vars."""
-    t = glue.get_table(DatabaseName=os.environ["GLUE_DATABASE"],
-                       Name=os.environ["GLUE_TABLE"])["Table"]
-    spellings = t.get("Parameters", {}).get("dq.known_spellings", "")
+def get_expected_schema_from_glue():
+    """Reads the expected schema (columns, types, allowed spellings) from the Glue Data Catalog table
+    set in the env vars GLUE_DATABASE / GLUE_TABLE (aws_bytes_lake.yellow_raw)."""
+    table = glue.get_table(DatabaseName=os.environ["GLUE_DATABASE"],
+                           Name=os.environ["GLUE_TABLE"])["Table"]
+    spellings = table.get("Parameters", {}).get("dq.known_spellings", "")
     return {
-        # Glue stores lower-case column names and Hive types: bigint / double / timestamp / string
-        "types": {c["Name"].lower(): c["Type"].lower() for c in t["StorageDescriptor"]["Columns"]},
+        # Glue keeps column names in lower case and uses its own type names
+        "types": {c["Name"].lower(): c["Type"].lower() for c in table["StorageDescriptor"]["Columns"]},
         "known_spellings": {x.strip() for x in spellings.split(",") if x.strip()},
     }
 
@@ -105,58 +67,67 @@ def load_contract():
 # S3 reads for Tier 1 (metadata + footer only)
 # ---------------------------------------------------------------------------
 def head(bucket, key):
-    """HeadObject with checksums: size, checksum identity, Lander metadata. Reads no data."""
-    h = s3.head_object(Bucket=bucket, Key=key, ChecksumMode="ENABLED")
+    """S3 HeadObject (reads no data): size, a checksum to recognise the same file again, and the
+    metadata the Lander (lander_lambda.py) wrote when it copied the file in: source-url, source-bytes.
+    Why: these answer Size = what the source sent and Same file not delivered twice for free."""
+    info = s3.head_object(Bucket=bucket, Key=key, ChecksumMode="ENABLED")
     # Which checksum S3 stored: ChecksumCRC32 / ChecksumCRC64NVME / ... (depends on the uploader)
-    alg = next((k for k in h if k.startswith("Checksum") and k != "ChecksumType"), None)
+    alg = next((k for k in info if k.startswith("Checksum") and k != "ChecksumType"), None)
     if alg:
-        # algorithm + type + value: composite CRCs change with part size, so all three must match
-        identity = f"{alg}:{h.get('ChecksumType', '')}:{h[alg]}"
+        # keep algorithm + type + value: the same file uploaded in different part sizes gets a different checksum
+        identity = f"{alg}:{info.get('ChecksumType', '')}:{info[alg]}"
     else:
-        identity = f"ETag:{h['ETag'].strip(chr(34))}"     # fallback: ETag (multipart ETag != file MD5)
+        identity = f"ETag:{info['ETag'].strip(chr(34))}"     # no checksum stored: use the ETag, S3's fingerprint of the upload
     return {
-        "size": h["ContentLength"],
+        "size": info["ContentLength"],
         "checksum": identity,
-        "landed_at": h["LastModified"].isoformat(),
-        "meta": h.get("Metadata", {}),                      # source-url / source-etag / source-bytes
+        "landed_at": info["LastModified"].isoformat(),
+        "meta": info.get("Metadata", {}),                      # source-url / source-etag / source-bytes
     }
 
 
 def ranged(bucket, key, start, end):
-    """GET only bytes start..end (inclusive) of the object."""
+    """Download only part of the file: bytes start to end (both included, counting from 0).
+    Why: the checks in Tier 1 need only the footer at the end of the file, so a bad file can be
+    quarantined without downloading its data, and a 1 GB file costs the same as a 1 MB one."""
     return s3.get_object(Bucket=bucket, Key=key, Range=f"bytes={start}-{end}")["Body"].read()
 
 
 def read_footer(bucket, key, size):
     """
-    Parquet file = [PAR1][row groups ...][footer][4-byte footer length][PAR1].
-    GET 1: last 8 bytes -> footer length + magic.  GET 2: the footer.
-    pyarrow parses "PAR1" + footer as if it were the whole file (it only reads metadata).
-    Returns (FileMetaData, bytes_read).
+    Reads only the footer: the small part at the end of a Parquet file that lists its columns,
+    types and row counts. Layout: [PAR1][row groups ...][footer][footer length, 4 bytes][PAR1].
+    2 small reads: the last 8 bytes (footer length + PAR1), then the footer itself.
+    Why: the footer alone answers File is readable, File has rows and every column check,
+    so Tier 1 needs a few KB instead of the whole file.
+    Returns (footer metadata, bytes downloaded).
     """
-    if size < 12:                                           # smaller than header + length + magic
+    if size < 12:                                           # smallest possible Parquet file: PAR1 + footer length + PAR1
         raise NotParquet(f"file too small ({size} B)")
-    tail = ranged(bucket, key, size - 8, size - 1)
+    tail = ranged(bucket, key, size - 8, size - 1)          # last 8 bytes: footer length + PAR1
+    # File is readable: a Parquet file always ends with "PAR1"; if not, it was cut off or isn't Parquet
     if tail[4:] != b"PAR1":
         raise NotParquet("last 4 bytes are not PAR1 (cut-off or not Parquet)")
-    flen = struct.unpack("<I", tail[:4])[0]                 # footer length, little-endian uint32
-    if flen + 12 > size:
+    flen = struct.unpack("<I", tail[:4])[0]                 # footer length in bytes
+    if flen + 12 > size:                                    # a footer bigger than the file = the end of the file is damaged
         raise NotParquet(f"footer length {flen} B larger than the file")
-    footer = ranged(bucket, key, size - 8 - flen, size - 1)  # footer + length + magic
+    footer_block = ranged(bucket, key, size - 8 - flen, size - 1)   # footer + its length + PAR1
     try:
-        md = pq.read_metadata(pa.BufferReader(b"PAR1" + footer))
-    except Exception as e:                                  # pyarrow raises various types
+        # pyarrow reads "PAR1" + footer_block as if it were a whole file (it only needs the metadata)
+        footer_meta = pq.read_metadata(pa.BufferReader(b"PAR1" + footer_block))
+    except Exception as e:                                  # any parse error = damaged footer
         raise NotParquet(f"footer does not parse: {e}")
-    return md, 8 + len(footer)                              # 2 GETs: 8 B + (footer + 8 B)
+    return footer_meta, 8 + len(footer_block)               # bytes downloaded, kept in the file log (footer_bytes_read)
 
 
 # ---------------------------------------------------------------------------
-# Tier 1 checks
+# Tier 1: file-level checks
 # ---------------------------------------------------------------------------
 def hive_name(arrow_type):
-    """Exact Hive/Glue type name of a Parquet column (the contract asks for an exact match)."""
+    """Translate a column type from pyarrow's name (int64, float64, ...) to the Glue table's name
+    (bigint, double, ...), so the file's types can be compared with the expected schema."""
     if pa.types.is_null(arrow_type):
-        return "null"           # all-empty column: holds no values, so it fits any type (16-Nov rule)
+        return "null"           # all-empty column: holds no values, so it fits any type
     for test, name in [(pa.types.is_int64, "bigint"), (pa.types.is_int32, "int"),
                        (pa.types.is_int16, "smallint"), (pa.types.is_int8, "tinyint"),
                        (pa.types.is_float64, "double"), (pa.types.is_float32, "float"),
@@ -165,71 +136,85 @@ def hive_name(arrow_type):
             return name
     if pa.types.is_string(arrow_type) or pa.types.is_large_string(arrow_type):
         return "string"
-    return str(arrow_type)
+    return str(arrow_type)      # any other type keeps pyarrow's name, so it never matches -> type difference
 
 
-def check_schema(md, reasons, notes, c):
-    """Checks 4-7 against the contract c (from load_contract).
-    reasons = quarantine the file, notes = pass + tell a human."""
-    schema = md.schema.to_arrow_schema()
-    seen = {}                                               # lower-case name -> original name
-    for f in schema:
-        low = f.name.lower()
-        if low in seen:                                     # check 5: e.g. airport_fee AND Airport_fee in one file
-            reasons.append(f"ambiguous columns {seen[low]} / {f.name}")
+def check_schema(footer_meta, reasons, notes, expected):
+    """Compares the file's columns (read from the footer) with the expected schema.
+    A problem found here either quarantines the file (added to reasons)
+    or lets it pass with a message for a person (added to notes)."""
+    schema = footer_meta.schema.to_arrow_schema()
+    seen = {}                                               # lower-case name -> name as written in the file
+    for col in schema:
+        name_lower = col.name.lower()
+
+        # No column twice: the same name in different case, e.g. airport_fee and Airport_fee
+        if name_lower in seen:
+            reasons.append(f"ambiguous columns {seen[name_lower]} / {col.name}")
             continue
-        seen[low] = f.name
-        if low not in c["types"]:                           # check 7: new column -> pass + note
-            notes.append(f"new column {f.name} ({f.type}) not in the contract")
+        seen[name_lower] = col.name
+
+        # New column: not in the expected schema -> only a note, the file still passes
+        if name_lower not in expected["types"]:
+            notes.append(f"new column {col.name} ({col.type}) not in the expected schema")
             continue
-        if f.name != low and f.name not in c["known_spellings"]:   # check 5: spelling change
-            reasons.append(f"column spelling {f.name} not in the contract")
-        want, got = c["types"][low], hive_name(f.type)      # check 6: exact type match
-        if got != "null" and got != want:                   # all-empty column holds no values -> fits any type
-            reasons.append(f"type {f.name}: {got} differs from the contract ({want})")
-    for col in c["types"]:                                  # check 4: every contract column present
-        if col not in seen:
-            reasons.append(f"missing required column {col}")
+
+        # Column spellings = expected schema: lower case, or a spelling listed in dq.known_spellings
+        if col.name != name_lower and col.name not in expected["known_spellings"]:
+            reasons.append(f"column spelling {col.name} not in the expected schema")
+
+        # Column types = expected schema: exact match; a column with no values (type "null") fits any type
+        want, got = expected["types"][name_lower], hive_name(col.type)
+        if got != "null" and got != want:
+            reasons.append(f"type {col.name}: {got} differs from the expected schema ({want})")
+
+    # Every expected column present
+    for expected_col in expected["types"]:
+        if expected_col not in seen:
+            reasons.append(f"missing required column {expected_col}")
 
 
-def tier1(bucket, key):
-    """Runs Tier 1 for one object. Returns the result dict (status passed / quarantined), no writes."""
-    h = head(bucket, key)
+def tier1(bucket, key, info):
+    """Tier 1 = the file-level checks, from S3 metadata (info, from head) + the footer only (no rows read).
+    Returns this file's result (status passed / quarantined). Writes nothing."""
     reasons, notes = [], []
     res = {
         "file": key,
-        "size_bytes": h["size"],
-        "checksum": h["checksum"],
-        "landed_at": h["landed_at"],
-        "source_url": h["meta"].get("source-url"),
+        "size_bytes": info["size"],
+        "checksum": info["checksum"],
+        "landed_at": info["landed_at"],
+        "source_url": info["meta"].get("source-url"),
         "reasons": reasons,
         "notes": notes,
     }
-    # check 2: size vs what the source served (the Lander stamps source-bytes)
-    src = h["meta"].get("source-bytes")
-    if src is None:
+    # Size = what the source sent: the Lander stamps the source's byte count on the object (source-bytes)
+    source_bytes = info["meta"].get("source-bytes")
+    if source_bytes is None:
         notes.append("no source-bytes metadata; size check skipped")
-    elif int(src) != h["size"]:
-        reasons.append(f"size {h['size']} B != source {src} B")
-    # check 1: footer readable
+    elif int(source_bytes) != info["size"]:
+        reasons.append(f"size {info['size']} B != source {source_bytes} B")
+    # File is readable: the footer can be read and parsed
     try:
-        md, read = read_footer(bucket, key, h["size"])
+        footer_meta, bytes_read = read_footer(bucket, key, info["size"])
     except NotParquet as e:
         reasons.append(f"not readable Parquet: {e}")
         res.update(status="quarantined", footer_bytes_read=None)
         return res
-    res.update(num_rows=md.num_rows, footer_bytes_read=read)
-    if sum(md.row_group(i).num_rows for i in range(md.num_row_groups)) != md.num_rows:
-        reasons.append("row groups do not add up to footer num_rows")      # check 1 (consistency)
-    if md.num_rows == 0:                                                     # check 3
+    res.update(num_rows=footer_meta.num_rows, footer_bytes_read=bytes_read)
+    # File is readable: the row counts of the row groups add up to the file's row count (if not, the file is damaged)
+    if sum(footer_meta.row_group(i).num_rows for i in range(footer_meta.num_row_groups)) != footer_meta.num_rows:
+        reasons.append("row groups do not add up to footer num_rows")
+    # File has rows
+    if footer_meta.num_rows == 0:
         reasons.append("0 rows")
-    check_schema(md, reasons, notes, load_contract())                        # checks 4-7
+    # the column checks: No column twice, New column, spellings, types, Every expected column present
+    check_schema(footer_meta, reasons, notes, get_expected_schema_from_glue())
     res["status"] = "quarantined" if reasons else "passed"
     return res
 
 
 # ---------------------------------------------------------------------------
-# Tier 2 checks (rows)
+# Tier 2: row-level checks
 # ---------------------------------------------------------------------------
 def file_month(key):
     """The month a file is for, from its key: .../year=YYYY/month=MM/... or ..._YYYY-MM.parquet."""
@@ -237,102 +222,108 @@ def file_month(key):
     return (int(m.group(1)), int(m.group(2))) if m else None
 
 
-def find_col(schema, low_name):
-    """Actual spelling of a column in this file (names compared in lower case)."""
-    return next((f.name for f in schema if f.name.lower() == low_name), None)
+def find_col(schema, name_lower):
+    """How this file spells a column. name_lower = the column name in lower case, as the expected schema has it."""
+    return next((f.name for f in schema if f.name.lower() == name_lower), None)
 
 
-def tier2(bucket, key, res, write):
+def tier2(bucket, key, res):
     """
-    Downloads the file to /tmp (one GET) and reads it BATCH_ROWS rows at a time.
-    For each batch: R1 + R2 as vectorised masks -> valid rows / rejected rows (+ dq_reasons).
-    write=True  -> streams valid rows and rejected rows into two local Parquet files.
-    write=False -> counts only (dry run).
-    Returns the local paths written (valid, rejected); updates res with the counts.
+    Tier 2 = the row-level checks. Downloads the file to the Lambda's local disk (/tmp) and reads it
+    BATCH_ROWS rows at a time, so memory stays flat. In each batch the 2 row checks mark the bad rows,
+    and good rows and bad rows (+ dq_reasons) are written to two local Parquet files.
+    Returns the paths of those 2 files (the bad-rows path is None when no row failed) and adds the counts to res.
     """
-    src, valid_p, rej_p = f"{TMP}/src.parquet", f"{TMP}/valid.parquet", f"{TMP}/rejected.parquet"
-    s3.download_file(bucket, key, src)
-    pf = pq.ParquetFile(src)
-    schema = pf.schema_arrow
-    pick, drop = find_col(schema, PICKUP), find_col(schema, DROPOFF)   # present: Tier 1 checked them
+    local_file, good_path, bad_path = f"{TMP}/source.parquet", f"{TMP}/good_rows.parquet", f"{TMP}/bad_rows.parquet"
+    s3.download_file(bucket, key, local_file)
+    parquet_file = pq.ParquetFile(local_file)
+    schema = parquet_file.schema_arrow
+    pickup_name, dropoff_name = find_col(schema, PICKUP), find_col(schema, DROPOFF)   # both exist: Tier 1 checked that
 
-    # R2 bounds: [first day of the file's month, first day of the next month), in the column's own type
-    ym = file_month(key)
-    if ym:
-        y, m = ym
-        ny, nm = (y + 1, 1) if m == 12 else (y, m + 1)
-        ts_type = schema.field(pick).type
+    # Pickup outside the file's month: bounds = first moment of the month up to (not incl.) the next month,
+    # in the same timestamp type as the column
+    year_month = file_month(key)
+    if year_month:
+        y, m = year_month
+        next_y, next_m = (y + 1, 1) if m == 12 else (y, m + 1)
+        ts_type = schema.field(pickup_name).type
         start = pa.scalar(dt.datetime(y, m, 1), type=ts_type)
-        end = pa.scalar(dt.datetime(ny, nm, 1), type=ts_type)
+        end = pa.scalar(dt.datetime(next_y, next_m, 1), type=ts_type)
     else:
         res["notes"].append("file month not found in the key; rule pickup_outside_file_month skipped")
 
-    r1_txt, r2_txt = pa.scalar(R1), pa.scalar(R2)
-    no_txt = pa.scalar(None, type=pa.string())
-    valid_w = pq.ParquetWriter(valid_p, schema) if write else None
-    rej_w = None                                            # opened only when the first bad row appears
-    counts = {R1: 0, R2: 0}
-    n_valid = n_rejected = 0
+    # labels written into dq_reasons
+    neg_txt, month_txt = pa.scalar(NEGATIVE_TRIP), pa.scalar(OUTSIDE_MONTH)
+    no_txt = pa.scalar(None, type=pa.string())                # empty label for a check the row passed
+    good_writer = pq.ParquetWriter(good_path, schema, compression=CODEC)
+    bad_writer = None                                         # opened only when the first bad row appears (no empty file)
+    counts = {NEGATIVE_TRIP: 0, OUTSIDE_MONTH: 0}
+    n_good = n_bad_total = 0
     try:
-        for batch in pf.iter_batches(batch_size=BATCH_ROWS):
-            t = pa.Table.from_batches([batch], schema=schema)
-            p, d = t.column(pick), t.column(drop)
-            # fill_null(False): a NULL time cannot be judged, so the rule does not reject the row
-            bad1 = pc.fill_null(pc.less(d, p), False)                       # R1 dropoff < pickup
-            if ym:
-                bad2 = pc.fill_null(pc.or_(pc.less(p, start), pc.greater_equal(p, end)), False)  # R2
+        for batch in parquet_file.iter_batches(batch_size=BATCH_ROWS):
+            chunk = pa.Table.from_batches([batch], schema=schema)
+            pickup, dropoff = chunk.column(pickup_name), chunk.column(dropoff_name)
+            # Negative trip duration (dropoff before pickup).
+            # fill_null(False): a missing time can't be judged, so the row is kept (same in both checks)
+            bad_negative_trip = pc.fill_null(pc.less(dropoff, pickup), False)
+            # Pickup outside the file's month (not checked when the key has no month)
+            if year_month:
+                bad_outside_month = pc.fill_null(pc.or_(pc.less(pickup, start), pc.greater_equal(pickup, end)), False)
             else:
-                bad2 = pa.chunked_array([pa.array([False] * t.num_rows)])
-            bad = pc.or_(bad1, bad2)
-            nb = pc.sum(pc.cast(bad, pa.int64())).as_py() or 0
-            counts[R1] += pc.sum(pc.cast(bad1, pa.int64())).as_py() or 0
-            counts[R2] += pc.sum(pc.cast(bad2, pa.int64())).as_py() or 0
-            n_rejected += nb
-            n_valid += t.num_rows - nb
-            if not write:
-                continue
-            valid_w.write_table(t.filter(pc.invert(bad)))
-            if nb:
-                rows = t.filter(bad)
-                # dq_reasons: every rule the row failed, joined with ";"
+                bad_outside_month = pa.chunked_array([pa.array([False] * chunk.num_rows)])   # month unknown: no row fails
+            bad = pc.or_(bad_negative_trip, bad_outside_month)
+            # count the bad rows: True counts as 1
+            n_bad = pc.sum(pc.cast(bad, pa.int64())).as_py() or 0
+            counts[NEGATIVE_TRIP] += pc.sum(pc.cast(bad_negative_trip, pa.int64())).as_py() or 0
+            counts[OUTSIDE_MONTH] += pc.sum(pc.cast(bad_outside_month, pa.int64())).as_py() or 0
+            n_bad_total += n_bad
+            n_good += chunk.num_rows - n_bad
+            good_writer.write_table(chunk.filter(pc.invert(bad)))
+            if n_bad:
+                bad_rows = chunk.filter(bad)
+                # dq_reasons: every check the row failed, joined with ";"
                 why = pc.binary_join_element_wise(
-                    pc.if_else(pc.filter(bad1, bad), r1_txt, no_txt),
-                    pc.if_else(pc.filter(bad2, bad), r2_txt, no_txt),
+                    pc.if_else(pc.filter(bad_negative_trip, bad), neg_txt, no_txt),
+                    pc.if_else(pc.filter(bad_outside_month, bad), month_txt, no_txt),
                     ";", null_handling="skip")
-                rows = rows.append_column("dq_reasons", why)
-                if rej_w is None:
-                    rej_w = pq.ParquetWriter(rej_p, rows.schema)
-                rej_w.write_table(rows)
+                bad_rows = bad_rows.append_column("dq_reasons", why)
+                if bad_writer is None:
+                    bad_writer = pq.ParquetWriter(bad_path, bad_rows.schema, compression=CODEC)
+                bad_writer.write_table(bad_rows)
     finally:
-        if valid_w:
-            valid_w.close()
-        if rej_w:
-            rej_w.close()
-        os.remove(src)                                      # the container is reused: free /tmp now
+        good_writer.close()
+        if bad_writer:
+            bad_writer.close()
+        os.remove(local_file)                                 # the container is reused: free /tmp now
 
-    res.update(rows_valid=n_valid, rows_rejected=n_rejected, rejects_by_rule=counts,
+    res.update(rows_valid=n_good, rows_rejected=n_bad_total, rejects_by_rule=counts,
                bytes_read_tier2=res["size_bytes"])
-    if n_rejected:
+    if n_bad_total:
         res["status"] = "passed_with_rejects"
-    return (valid_p if write else None), (rej_p if rej_w else None)
+    return good_path, (bad_path if bad_writer else None)
 
 
-def check_file(bucket, key, write, gate=None):
-    """Tier 1, then Tier 2 only if Tier 1 passed. Returns (result, valid_path, rejected_path).
-    gate(res) is called right after Tier 1 (live path: the duplicate guard); if it returns False
-    the call stops there, so a duplicate never pays for reading its rows. Result is then None."""
+def run_checks(bucket, key, gate=None):
+    """
+    Reads the S3 metadata, runs gate (live mode: Same file not delivered twice), then the file-level
+    checks (Tier 1), then the row-level checks (Tier 2) only if Tier 1 passed.
+    Returns (result, good-rows file, bad-rows file); the two paths are None when Tier 2 did not run.
+    If gate returns False everything stops before any check and (None, None, None) comes back,
+    so a duplicate costs one metadata call: no footer and no rows are read.
+    """
     t0 = time.time()
-    res = tier1(bucket, key)
-    res["tier1_ms"] = int((time.time() - t0) * 1000)
-    if gate and not gate(res):
+    info = head(bucket, key)                                  # size + checksum, reads no data
+    if gate and not gate(info):
         return None, None, None
-    valid_p = rej_p = None
+    res = tier1(bucket, key, info)                            # res = this file's result, written to the file log
+    res["tier1_ms"] = int((time.time() - t0) * 1000)
+    good_path = bad_path = None
     if res["status"] == "passed":
-        valid_p, rej_p = tier2(bucket, key, res, write)
+        good_path, bad_path = tier2(bucket, key, res)
     res["duration_ms"] = int((time.time() - t0) * 1000)
-    # peak memory of this container so far (MB; Linux reports KB) - Lambda sizing evidence
+    # peak memory of this container so far, in MB (Linux reports KB): shows whether the memory setting fits
     res["max_rss_mb"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // 1024
-    return res, valid_p, rej_p
+    return res, good_path, bad_path
 
 
 # ---------------------------------------------------------------------------
@@ -343,27 +334,28 @@ def zone_key(zone, key):
     return f"{zone}/{PATH_NAME}/" + key.split("/", 1)[1]
 
 
-def publish(bucket, key, res, valid_p, rej_p):
-    """Write this result's outputs, then delete copies an earlier result left in the other zones.
-    Returns {zone: key written}."""
+def publish(bucket, key, res, good_path, bad_path):
+    """Puts the file in the folder for its result: validated/ (passed), quarantine/ (quarantined), or
+    validated/ + rejected/ (passed with bad rows). Then deletes any old copy that an earlier check of the
+    same file left in another folder. Returns {folder: key written}."""
     written = {}
     try:
         if res["status"] in ("passed", "quarantined"):
             zone = "validated" if res["status"] == "passed" else "quarantine"
-            s3.copy_object(Bucket=bucket, Key=zone_key(zone, key),       # server-side copy, keeps metadata
-                           CopySource={"Bucket": bucket, "Key": key})
+            s3.copy_object(Bucket=bucket, Key=zone_key(zone, key),
+                           CopySource={"Bucket": bucket, "Key": key})   # file unchanged: copy inside S3, no download
             written[zone] = zone_key(zone, key)
         else:                                                            # passed_with_rejects
             meta = {"Metadata": {"source-key": key}}
-            s3.upload_file(valid_p, bucket, zone_key("validated", key), ExtraArgs=meta)
-            s3.upload_file(rej_p, bucket, zone_key("rejected", key), ExtraArgs=meta)
+            s3.upload_file(good_path, bucket, zone_key("validated", key), ExtraArgs=meta)
+            s3.upload_file(bad_path, bucket, zone_key("rejected", key), ExtraArgs=meta)
             written["validated"] = zone_key("validated", key)
             written["rejected"] = zone_key("rejected", key)
         for zone in ZONES:                                               # re-published file changed result
             if zone not in written:
                 s3.delete_object(Bucket=bucket, Key=zone_key(zone, key))  # no error if it does not exist
     finally:
-        for p in (valid_p, rej_p):                                       # free /tmp for the next call
+        for p in (good_path, bad_path):                                       # free /tmp for the next call
             if p and os.path.exists(p):
                 os.remove(p)
     return written
@@ -371,13 +363,13 @@ def publish(bucket, key, res, valid_p, rej_p):
 
 def log_row(table, res, sk, conditional, run_id):
     """
-    Put the result row. Live mode is conditional (check 8, duplicate):
-    write only if no row yet, OR the checksum changed (re-publish), OR the earlier run never copied
-    (copied = false lets a failed run be retried; two simultaneous deliveries can both pass - harmless,
-    the outputs are the same). Returns False when the condition blocks it = same file already processed.
+    Writes the file's result row. conditional=True (live mode) is the check Same file not delivered twice:
+    the row is written only if there is none yet, the checksum changed (file re-published), or the last
+    run did not finish (copied = false). Returns False when blocked = this file was already processed.
+    (Two deliveries at the same moment can both get through; harmless, the outputs are the same.)
     """
-    # alert_status = is this file still owed a notification? (his rules, 20-Nov 18:40 + 20:00)
-    #   "pending"    -> quarantined, or passed with rejected rows (live path AND measuring run)
+    # alert_status = is this file still owed a notification?
+    #   "pending"    -> quarantined, or passed with bad rows (live and compare mode)
     #   "not_needed" -> passed clean
     #   "sent"       -> written by the alert notifier after it emailed this row
     alert_status = "pending" if res["status"] in ("quarantined", "passed_with_rejects") else "not_needed"
@@ -386,6 +378,7 @@ def log_row(table, res, sk, conditional, run_id):
                 run_id=run_id)                 # which checker execution wrote this row (Lambda request ID)
     kwargs = {"Item": item}
     if conditional:
+        # no row yet  OR  checksum changed (re-published)  OR  last run did not finish
         kwargs["ConditionExpression"] = "attribute_not_exists(#f) OR checksum <> :c OR copied = :no"
         kwargs["ExpressionAttributeNames"] = {"#f": "file"}
         kwargs["ExpressionAttributeValues"] = {":c": res["checksum"], ":no": False}
@@ -397,7 +390,7 @@ def log_row(table, res, sk, conditional, run_id):
 
 
 def mark_copied(table, key, sk, written):
-    """Mark the log row done: copied = true + where each output went."""
+    """Marks the log row done: copied = true + where each output file went."""
     table.update_item(Key={"file": key, "checker": sk},
                       UpdateExpression="SET copied = :yes, copied_to = :to",
                       ExpressionAttributeValues={":yes": True, ":to": written})
@@ -407,37 +400,44 @@ def mark_copied(table, key, sk, written):
 # Handler
 # ---------------------------------------------------------------------------
 def handler(event, context=None):
+    """
+    Entry point. The event decides the mode:
+      live     EventBridge "Object Created" for a new file under raw/ (with the duplicate guard)
+      compare  {"bucket", "key", "mode": "compare"} from the Step Functions run over many files
+    """
     if "detail" in event:                                   # EventBridge S3 "Object Created"
         bucket = event["detail"]["bucket"]["name"]
         key = urllib.parse.unquote_plus(event["detail"]["object"]["key"])
         mode = "live"
-    else:                                                   # Step Functions / laptop
-        bucket, key, mode = event["bucket"], event["key"], event.get("mode", "dry_run")
-    if not key.startswith("raw/"):                          # loop guard: never check our own outputs
+    else:                                                   # Step Functions
+        bucket, key, mode = event["bucket"], event["key"], "compare"
+    # only files under raw/: our own outputs (validated/, rejected/, ...) also create S3 events,
+    # and checking them would start an endless loop
+    if not key.startswith("raw/"):
         return {"file": key, "status": "ignored", "reason": "not under raw/"}
-
-    if mode == "dry_run":                                   # laptop: counts only, nothing written
-        return check_file(bucket, key, write=False)[0]
 
     table = boto3.resource("dynamodb").Table(os.environ["FILE_LOG_TABLE"])
     run_id = getattr(context, "aws_request_id", "local")   # this execution's ID, stamped on the log row
     if mode == "compare":
-        # measuring run: always write the row (no duplicate guard), same outputs as the live path;
-        # a re-run resets quarantined / passed_with_rejects files to "pending", so they are reported again (his rule)
+        # compare mode: always write the row (no duplicate check), same outputs as live mode;
+        # a re-run sets quarantined / passed_with_rejects files to "pending" again, so they are reported again
         sk = f"{PATH_NAME}#compare"
-        res, valid_p, rej_p = check_file(bucket, key, write=True)
+        res, good_path, bad_path = run_checks(bucket, key)
         log_row(table, dict(res, copied=False), sk, conditional=False, run_id=run_id)
-        res["copied_to"] = publish(bucket, key, res, valid_p, rej_p)
+        res["copied_to"] = publish(bucket, key, res, good_path, bad_path)
         mark_copied(table, key, sk, res["copied_to"])
         return dict(res, run_id=run_id)
 
-    # live: Tier 1 -> conditional log row (copied = false) = the lock / duplicate guard (check 8)
-    #       -> Tier 2 -> final log row -> outputs -> mark copied
+    # live mode: claim the log row (Same file not delivered twice) -> Tier 1 -> Tier 2
+    #            -> final log row -> outputs -> mark copied
     sk = PATH_NAME
 
-    def claim(t1_res):
-        """Duplicate guard right after Tier 1: False = same file already processed."""
-        if log_row(table, dict(t1_res, copied=False), sk, conditional=True, run_id=run_id):
+    def claim(info):
+        """Same file not delivered twice, before any check: False = this exact file was already processed.
+        Needs only the checksum from head, so a duplicate stops before the footer is read."""
+        # status "checking" until the full result row replaces it after the checks
+        first_row = {"file": key, "checksum": info["checksum"], "status": "checking", "copied": False}
+        if log_row(table, first_row, sk, conditional=True, run_id=run_id):
             return True
         table.update_item(Key={"file": key, "checker": sk},                 # count the skip
                           UpdateExpression="ADD duplicate_count :one SET last_duplicate_at = :t, "
@@ -447,21 +447,11 @@ def handler(event, context=None):
                                                      ":none": [], ":r": [run_id]})   # every duplicate run's ID
         return False
 
-    res, valid_p, rej_p = check_file(bucket, key, write=True, gate=claim)
+    res, good_path, bad_path = run_checks(bucket, key, gate=claim)
     if res is None:
         return {"file": key, "status": "skipped_duplicate", "run_id": run_id}
-    log_row(table, dict(res, copied=False), sk, conditional=False, run_id=run_id)   # this call owns the row now
-    res["copied_to"] = publish(bucket, key, res, valid_p, rej_p)
+    log_row(table, dict(res, copied=False), sk, conditional=False, run_id=run_id)   # replace the claim row with the full result
+    res["copied_to"] = publish(bucket, key, res, good_path, bad_path)
     mark_copied(table, key, sk, res["copied_to"])
     return dict(res, run_id=run_id)
 
-
-if __name__ == "__main__":
-    # Laptop dry run as the runner role (from the PoC folder):  python lambda\lambda_checker.py BUCKET KEY
-    # (set GLUE_DATABASE=aws_bytes_lake and GLUE_TABLE=yellow_raw first: the contract is read from Glue;
-    #  set TMP_DIR if /tmp does not exist, e.g. on Windows)
-    import json
-    import sys
-    TMP = os.environ.get("TMP_DIR", TMP)
-    print(json.dumps(handler({"bucket": sys.argv[1], "key": sys.argv[2], "mode": "dry_run"}),
-                     indent=2, default=str))

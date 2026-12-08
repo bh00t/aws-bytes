@@ -4,7 +4,7 @@
 # What this stack builds (one region, ap-south-1):
 #   LAND   Step Functions "aws-bytes-dq-land" runs the Lander Lambda once per month
 #          -> TLC file streamed from CloudFront into raw/ + Glue partition registered
-#   Two approaches to the same data quality check (same files, contract, statuses, outputs, file log):
+#   Two approaches to the same data quality check (same files, expected schema, statuses, outputs, file log):
 #   CHECK - lambda approach
 #          S3 "Object Created" under raw/nyc-taxi/ -> EventBridge rule -> Lambda checker
 #          Tier 1 (file, from the Parquet footer) + Tier 2 (rows) -> outputs in this approach's folders:
@@ -15,8 +15,8 @@
 #   MEASURE - lambda approach: Step Functions "aws-bytes-dq-compare" runs the Lambda checker over every
 #          landed file (same checks, same outputs, file-log SK lambda#compare)
 #   CHECK + MEASURE - glue-etl approach: Step Functions "aws-bytes-dq-compare-glue-etl" runs the Glue ETL
-#          job "aws-bytes-dq-glue-etl" once per landed file (file checks = Glue Data Quality native rules, own code only where none exists,
-#          row checks = Glue Data Quality row-level rules) -> validated|rejected|quarantine/glue-etl/
+#          job "aws-bytes-dq-glue-etl" once per landed file (file-level checks = Glue Data Quality native rules, own code only where none exists,
+#          row-level checks = Glue Data Quality row-level rules) -> validated|rejected|quarantine/glue-etl/
 #          + file-log SK glue-etl#compare. Measuring runs only (no live path).
 #   ALERT  every quarantined file and every file with rejected rows is logged alert_status = pending;
 #          EventBridge Scheduler (every 15 min) -> alert notifier Lambda -> ONE SNS email PER APPROACH -> rows marked "sent"
@@ -34,7 +34,7 @@ Description: AWS Bytes Data Quality Check - TLC Yellow landing + lambda and glue
 
 Parameters:
   # Public SSM parameter published by the AWS SDK for pandas team -> pinned layer ARN.
-  # 3.18.0 = AWSSDKPandas-Python312-Arm64:32 in ap-south-1 (checked 17-Nov). Gives pyarrow.
+  # 3.18.0 = AWSSDKPandas-Python312-Arm64:32 in ap-south-1 (checked Nov 2026). Gives pyarrow.
   PandasLayerArn:
     Type: AWS::SSM::Parameter::Value<String>
     Default: /aws/service/aws-sdk-pandas/3.18.0/py3.12/arm64/layer-arn
@@ -51,11 +51,19 @@ Parameters:
   DeployBucketName:
     Type: String
     Default: ""
-  # Parquet codec for the files the Glue job rewrites (valid rows / rejected rows). Spark's own default is snappy.
+  # Parquet codec for the files each checker rewrites (valid rows / rejected rows). The writers' own
+  # default (snappy) made the rewritten files bigger than the source (GZIP up to Jan 2023, ZSTD after).
+  # Lambda: the AWS SDK for pandas layer builds pyarrow with snappy + gzip only (no zstd) -> gzip,
+  #         the same codec as every source file that gets rewritten.
+  LambdaOutputCompression:
+    Type: String
+    Default: gzip
+    AllowedValues: [gzip, snappy, none]
+  # Glue (Spark): zstd = the source's current codec, smaller than snappy.
   GlueOutputCompression:
     Type: String
-    Default: snappy
-    AllowedValues: [snappy, zstd, gzip, lz4, none]
+    Default: zstd
+    AllowedValues: [zstd, snappy, gzip, lz4, none]
 
 Conditions:
   DeployBucketGiven: !Not [!Equals [!Ref DeployBucketName, ""]]
@@ -82,7 +90,7 @@ Resources:
           EventBridgeEnabled: true
 
   # ---------------------------------------------------------------------------
-  # GLUE DATA CATALOG - database + table over raw/ (the contract schema)
+  # GLUE DATA CATALOG - database + table over raw/ (the expected schema)
   # ---------------------------------------------------------------------------
   LakeDatabase:
     Type: AWS::Glue::Database
@@ -92,7 +100,7 @@ Resources:
         Name: aws_bytes_lake
         Description: AWS Bytes lake - tables over the lake bucket
 
-  # THE DATA CONTRACT (one reference for every checker path): the Glue table yellow_raw =
+  # THE EXPECTED SCHEMA (one reference for both approaches): the Glue table yellow_raw =
   # the feed's original schema (the 2019 files), exact types. Any file whose schema differs
   # (type, spelling, missing column) is quarantined; a new column passes with a note.
   # The Lambda checker and the Glue ETL job read it on every run.
@@ -393,7 +401,7 @@ Resources:
                   - !Sub ${LakeBucket.Arn}/validated/lambda/*     # this approach's folders only
                   - !Sub ${LakeBucket.Arn}/rejected/lambda/*
                   - !Sub ${LakeBucket.Arn}/quarantine/lambda/*
-              - Sid: ReadContract               # the contract = columns + dq.* parameters of yellow_raw
+              - Sid: ReadExpectedSchema             # the expected schema = columns + dq.* parameters of yellow_raw
                 Effect: Allow
                 Action: glue:GetTable
                 Resource:
@@ -414,7 +422,7 @@ Resources:
     DependsOn: FooterCheckerLogGroup
     Properties:
       FunctionName: aws-bytes-dq-footer-checker
-      Description: Tier 1 file checks from the Parquet footer + Tier 2 row checks; splits valid and rejected rows
+      Description: Tier 1 file-level checks from the Parquet footer + Tier 2 row-level checks; splits good and bad rows
       Runtime: python3.12
       Architectures: [arm64]
       Handler: lambda_checker.handler
@@ -429,8 +437,9 @@ Resources:
       Environment:
         Variables:
           FILE_LOG_TABLE: !Ref FileLogTable
-          GLUE_DATABASE: aws_bytes_lake         # where the contract lives
+          GLUE_DATABASE: aws_bytes_lake         # where the expected schema lives
           GLUE_TABLE: yellow_raw
+          OUTPUT_COMPRESSION: !Ref LambdaOutputCompression   # codec for the rewritten valid / rejected files
       Tags:                                     # cost allocation tags (activate once in Billing; up to 24 h to appear)
         - { Key: project, Value: aws-bytes }
         - { Key: poc, Value: data-quality-arrival-check }
@@ -751,18 +760,22 @@ Resources:
                 Effect: Allow
                 Action: [s3:PutObject, s3:GetObject, s3:DeleteObject]
                 Resource: !Sub ${LakeBucket.Arn}/_tmp/glue-etl/*
-              - Sid: ReadContract               # the contract = columns + dq.* parameters of yellow_raw
+              - Sid: ReadExpectedSchema             # the expected schema = columns + dq.* parameters of yellow_raw
                 Effect: Allow
                 Action: glue:GetTable
                 Resource:
                   - !Sub arn:aws:glue:${AWS::Region}:${AWS::AccountId}:catalog
                   - !Sub arn:aws:glue:${AWS::Region}:${AWS::AccountId}:database/aws_bytes_lake
                   - !Sub arn:aws:glue:${AWS::Region}:${AWS::AccountId}:table/aws_bytes_lake/yellow_raw
+              - Sid: ReadStoredRulesets         # the fixed DQDL rules live in the rulesets below, loaded by name
+                Effect: Allow
+                Action: glue:GetDataQualityRuleset
+                Resource: !Sub arn:aws:glue:${AWS::Region}:${AWS::AccountId}:dataQualityRuleset/aws-bytes-dq-*
               - Sid: PublishDqResults           # keep each evaluation's results in Glue (Data quality history)
                 Effect: Allow
                 Action: glue:PublishDataQuality
                 Resource: !Sub arn:aws:glue:${AWS::Region}:${AWS::AccountId}:dataQualityRuleset/*
-              - Sid: DqHistory                  # DetectAnomalies reads earlier results + its model (smoke 21-Nov: denied without this)
+              - Sid: DqHistory                  # DetectAnomalies reads earlier results + its model (denied without this)
                 Effect: Allow
                 Action: [glue:GetDataQualityResult, glue:GetDataQualityModel, glue:GetDataQualityModelResult]
                 Resource:
@@ -781,11 +794,74 @@ Resources:
                 Action: [logs:CreateLogGroup, logs:CreateLogStream, logs:PutLogEvents]
                 Resource: !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws-glue/*
 
+  # ---------------------------------------------------------------------------
+  # GLUE DATA QUALITY RULESETS - the fixed DQDL rules of the glue-etl job, kept here so they are
+  # reviewed in Git and deployed with the stack. The job loads them by name at run time.
+  # Not here: FileSize and FileUniqueness. They name the exact S3 file / folder being checked,
+  # so the job writes them per file. No TargetTable: these rules run inside the ETL job on the
+  # landed file (not on the catalog table), so they are not attached to yellow_raw.
+  # Keep the column lists in step with yellow_raw above: the job stops if they differ.
+  # ---------------------------------------------------------------------------
+  DqSchemaRuleset:
+    Type: AWS::Glue::DataQualityRuleset
+    Properties:
+      Name: aws-bytes-dq-schema
+      Description: "glue-etl checks: File has rows, Every expected column present, Column types = expected schema"
+      Ruleset: >-
+        Rules = [
+          RowCount > 0,
+          ColumnExists "vendorid", ColumnExists "tpep_pickup_datetime", ColumnExists "tpep_dropoff_datetime",
+          ColumnExists "passenger_count", ColumnExists "trip_distance", ColumnExists "ratecodeid",
+          ColumnExists "store_and_fwd_flag", ColumnExists "pulocationid", ColumnExists "dolocationid",
+          ColumnExists "payment_type", ColumnExists "fare_amount", ColumnExists "extra", ColumnExists "mta_tax",
+          ColumnExists "tip_amount", ColumnExists "tolls_amount", ColumnExists "improvement_surcharge",
+          ColumnExists "total_amount", ColumnExists "congestion_surcharge", ColumnExists "airport_fee",
+          SchemaMatch "expected_schema" = 1.0
+        ]
+      Tags: { project: aws-bytes, poc: data-quality-arrival-check, approach: glue-etl }
+
+  DqNamesRuleset:
+    Type: AWS::Glue::DataQualityRuleset
+    Properties:
+      Name: aws-bytes-dq-names
+      Description: "glue-etl check: Column spellings = expected schema"
+      Ruleset: >-
+        Rules = [
+          ColumnNamesMatchPattern "^(DOLocationID|PULocationID|RatecodeID|VendorID|airport_fee|congestion_surcharge|dolocationid|extra|fare_amount|improvement_surcharge|mta_tax|passenger_count|payment_type|pulocationid|ratecodeid|store_and_fwd_flag|tip_amount|tolls_amount|total_amount|tpep_dropoff_datetime|tpep_pickup_datetime|trip_distance|vendorid)$"
+        ]
+      Tags: { project: aws-bytes, poc: data-quality-arrival-check, approach: glue-etl }
+
+  DqNotesRuleset:
+    Type: AWS::Glue::DataQualityRuleset
+    Properties:
+      Name: aws-bytes-dq-notes
+      Description: "glue-etl checks (note only): New column, Unusual row count"
+      Ruleset: >-
+        Rules = [
+          ColumnCount <= 19,
+          DetectAnomalies "RowCount"
+        ]
+      Tags: { project: aws-bytes, poc: data-quality-arrival-check, approach: glue-etl }
+
+  DqRowsRuleset:
+    Type: AWS::Glue::DataQualityRuleset
+    Properties:
+      Name: aws-bytes-dq-rows
+      Description: "glue-etl row-level checks: Negative trip duration (dropoff before pickup), Pickup outside the file's month"
+      # Row-level CustomSql: each query returns the dq_row_id of every row that PASSES; the rest fail.
+      # dq_month_start / dq_month_end are added by the job from the file's S3 key (NULL = month unknown).
+      Ruleset: >-
+        Rules = [
+          CustomSql "select dq_row_id from primary where tpep_dropoff_datetime >= tpep_pickup_datetime or tpep_dropoff_datetime is null or tpep_pickup_datetime is null",
+          CustomSql "select dq_row_id from primary where tpep_pickup_datetime is null or dq_month_start is null or (tpep_pickup_datetime >= dq_month_start and tpep_pickup_datetime < dq_month_end)"
+        ]
+      Tags: { project: aws-bytes, poc: data-quality-arrival-check, approach: glue-etl }
+
   GlueEtlJob:
     Type: AWS::Glue::Job
     Properties:
       Name: aws-bytes-dq-glue-etl
-      Description: File checks (Glue Data Quality native rules) and row checks (Glue Data Quality row-level rules) on one landed file
+      Description: File-level checks (Glue Data Quality native rules) and row-level checks (Glue Data Quality row-level rules) on one landed file
       Role: !GetAtt GlueEtlRole.Arn
       GlueVersion: "5.0"                        # Spark 3.5, Python 3.11
       WorkerType: G.1X                          # 1 DPU per worker (4 vCPU, 16 GB)
@@ -793,7 +869,7 @@ Resources:
       Timeout: 15                               # minutes; largest month is ~130 MB
       MaxRetries: 0                             # a failed run shows as an error in the measuring run, no silent retry
       ExecutionProperty:
-        MaxConcurrentRuns: 40                   # same cap as the measuring run's Map (40 x 2 DPU = 80 DPU at peak)
+        MaxConcurrentRuns: 40                   # upper cap; the measuring run's Map starts 10 at a time
       Command:
         Name: glueetl
         PythonVersion: "3"
@@ -806,6 +882,7 @@ Resources:
         "--glue_table": yellow_raw
         "--file_key": none                      # always replaced by the measuring run (one file per run)
         "--output_compression": !Ref GlueOutputCompression
+        "--dq_ruleset_prefix": aws-bytes-dq         # stored rulesets: aws-bytes-dq-schema / -names / -notes / -rows
         "--enable-spark-ui": "true"             # Spark UI in the Glue console (job -> Runs -> run), live and after the run
         "--spark-event-logs-path": !Sub s3://${LakeBucket}/_spark-ui/glue-etl/   # outside raw/: no checker event
       Tags:                                     # cost allocation tags (activate once in Billing; up to 24 h to appear)
@@ -875,8 +952,8 @@ Resources:
           CheckFiles:
             Type: Map
             Items: "{% $states.input %}"
-            MaxConcurrency: 40                    # the job allows 40 concurrent runs; 93 files = 3 rounds.
-                                                  # Concurrency changes wall time only: each run is billed on its own
+            MaxConcurrency: 10                    # 10 runs at a time: at 40, the runs' ruleset loads (GetDataQualityRuleset)
+                                                  # hit Glue's API rate limit. Concurrency changes wall time only: each run is billed on its own
             ItemProcessor:
               ProcessorConfig: { Mode: INLINE }
               StartAt: RunJob

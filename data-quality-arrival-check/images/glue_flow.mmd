@@ -1,0 +1,17 @@
+flowchart TD
+    A["job run for one file in raw/"] --> B{"Size + Same file not delivered twice ok?"}
+    B -- no --> Q["quarantine/glue-etl/"]
+    B -- yes --> C{"File is readable?"}
+    C -- no --> Q
+    C -- yes --> D["read once + cache"]
+    D --> E{"No column twice?"}
+    E -- no --> Q
+    E -- yes --> F["rulesets schema + names + notes"]
+    F --> H{"any file-level check failed?"}
+    H -- yes --> Q
+    H -- no --> I["ruleset rows"]
+    I -- "no bad rows" --> V["validated/glue-etl/"]
+    I -- "bad rows" --> S["validated/glue-etl/ + rejected/glue-etl/"]
+    Q --> L[("file log, DynamoDB")]
+    V --> L
+    S --> L
